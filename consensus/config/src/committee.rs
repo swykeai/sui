@@ -472,8 +472,7 @@ mod tests {
         let t = committee.total_stake();
         // (A) committed_cert + quorum >= T + f + 1
         assert!(
-            committee.certification_threshold() + committee.quorum_threshold()
-                >= t + 1_250 + 1
+            committee.certification_threshold() + committee.quorum_threshold() >= t + 1_250 + 1
         );
     }
 
