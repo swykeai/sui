@@ -5,6 +5,7 @@ expression: committee
 epoch: 100
 total_stake: 55
 quorum_threshold: 37
+certification_threshold: 37
 validity_threshold: 19
 authorities:
   - stake: 1
