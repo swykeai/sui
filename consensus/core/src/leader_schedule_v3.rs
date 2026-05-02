@@ -183,23 +183,22 @@ impl LeaderScheduleV3 {
                 .saturating_sub(1)
     }
 
-    /// Returns the cached leader schedule. See `cached_schedule` for what
-    /// is refreshed every commit vs. only on rotation boundaries.
+    /// Returns the leader schedule for the next commit.
+    ///
+    /// next_commit_index and min_next_leader_round are determined from the current commit.
+    /// num_leaders is the size of the allowed-leaders set selected by score and
+    /// stake-threshold filtering — every allowed authority is offered a slot.
     pub(crate) fn next_commit_leader_schedule(&self) -> NextCommitLeaderSchedule {
         self.cached_schedule.clone()
     }
 
     pub(crate) fn compute_next_commit_leader_schedule(&self) -> NextCommitLeaderSchedule {
-        let num_leaders = self
-            .context
-            .protocol_config
-            .num_leaders_per_round()
-            .unwrap_or(1);
+        let allowed_leaders = self.select_allowed_leaders_with_fixed_config();
         NextCommitLeaderSchedule {
             next_commit_index: self.next_commit_index(),
             min_next_leader_round: self.min_next_leader_round(),
-            num_leaders,
-            allowed_leaders: self.select_allowed_leaders_with_fixed_config(),
+            num_leaders: allowed_leaders.len(),
+            allowed_leaders,
         }
     }
 
@@ -831,12 +830,10 @@ mod tests {
     #[tokio::test]
     async fn test_select_returns_next_commit_index_and_requested_count() {
         // With the default threshold disabled, no authority is "bad", so the
-        // full randomized order is available and selection returns exactly
-        // `num_leaders` authorities. With no pending commits, the returned
-        // CommitIndex is the default 1.
+        // full randomized order is available and `num_leaders` equals the
+        // committee size. With no pending commits, the returned CommitIndex
+        // is the default 1.
         let (mut ctx, _) = Context::new_for_test(4);
-        ctx.protocol_config
-            .set_num_leaders_per_round_for_testing(Some(3));
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(0);
         let context = Arc::new(ctx);
@@ -845,9 +842,9 @@ mod tests {
         assert_eq!(next.next_commit_index, 1);
         // No pending commits -> min_next_leader_round defaults to 1.
         assert_eq!(next.min_next_leader_round, 1);
-        assert_eq!(next.num_leaders, 3);
         // Threshold is 0, so every authority is allowed.
         assert_eq!(next.allowed_leaders.len(), 4);
+        assert_eq!(next.num_leaders, next.allowed_leaders.len());
         // The allowed-leaders list is a permutation of distinct authorities.
         let mut sorted = next.allowed_leaders.clone();
         sorted.sort();
@@ -1019,8 +1016,6 @@ mod tests {
         // Same state + same next_commit_index produces the same ordering on
         // every call.
         let (mut ctx, _) = Context::new_for_test(4);
-        ctx.protocol_config
-            .set_num_leaders_per_round_for_testing(Some(4));
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(0);
         let context = Arc::new(ctx);
