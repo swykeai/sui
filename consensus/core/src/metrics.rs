@@ -625,13 +625,13 @@ impl NodeMetrics {
             ).unwrap(),
             leader_schedule_total_scores: register_int_gauge_vec_with_registry!(
                 "leader_schedule_total_scores",
-                "LeaderScheduleV3 running total score per authority over the scoring window",
+                "LeaderScheduleV3 running per-authority score over the scoring window. Each commit contributes voting_stake * voted_stake (stake^2 units)",
                 &["authority"],
                 registry,
             ).unwrap(),
             leader_schedule_normalized_scores: register_gauge_vec_with_registry!(
                 "leader_schedule_normalized_scores",
-                "LeaderScheduleV3 per-authority total score divided by total leader stake in the scoring window",
+                "LeaderScheduleV3 per-authority total score divided by (running sum of per-commit leader stake) * committee total stake. Stake^2 over stake^2; a fraction with no stake dimension",
                 &["authority"],
                 registry,
             ).unwrap(),
