@@ -34,22 +34,22 @@ use crate::{
 /// from commit C-2 to commit with leader round > `r+1`.
 /// If there are multiple A blocks in this slot, `score[A] = 0`.
 ///
-/// Collect the set of distinct authorities B, such that A's voting block votes to
-/// (has an ancestor link to) B's round `r` block (leader block) in commit C-3.
-/// Then `voting_stake[A] = sum_{B in distinct set} stake(B)`.
+/// Collect the set of distinct authorities P, such that A's voting block votes to
+/// (has an ancestor link to) P's round `r` block (leader block) in commit C-3.
+/// Then `voted_for_stake[A] = sum_{P in distinct set} stake(P)`.
 ///
-/// Collect the set of distinct authorities D, such that a D's block at
-/// round `r+2` link to A's voting block in round `r+1`, from commit C-2 to commit with
-/// leader round > `r+2`.
-/// Then `voted_stake[A] = sum_{D in distinct set} stake(D)`.
+/// Collect the set of distinct authorities Q, such that a Q's round `r+2`
+/// block certifies (has an ancestor link to) A's voting block in round `r+1`,
+/// across commits from C-2 to commit with leader round > `r+2`.
+/// Then `certified_by_stake[A] = sum_{Q in distinct set} stake(Q)`.
 ///
-/// The overall score for A is `score[A] = voting_stake[A] * voted_stake[A]`.
+/// The overall score for A is `score[A] = voted_for_stake[A] * certified_by_stake[A]`.
 pub(crate) struct LeaderScheduleV3 {
     context: Arc<Context>,
     next_commit_index: CommitIndex,
     // Total scores per authority in the running window, indexed by AuthorityIndex.
-    // Each scored commit contributes `voting_stake[A] * voted_stake[A]` (stake²
-    // units) per authority A, summed across the running window.
+    // Each scored commit contributes `voted_for_stake[A] * certified_by_stake[A]`
+    // (stake² units) per authority A, summed across the running window.
     total_scores_per_authority: Vec<u64>,
     // Total number of leader-round blocks across the running window.
     // Used for metrics.
@@ -62,12 +62,12 @@ pub(crate) struct LeaderScheduleV3 {
 
     // Holds at most the last three committed subdags, for computing leader scores.
     // Score entries are produced once 3 commits have accumulated; on each
-    // subsequent `add_commit`, the oldest is evicted and the new commit appended.
+    // subsequent `add_commit`, the oldest is evicted and a new commit appended.
     pending_commits: VecDeque<CommittedSubDag>,
     // One entry per scored commit still in the running window. Used to
     // subtract a commit's contributions from `total_scores_per_authority` on
     // eviction. Bounded by `leader_schedule_window_size`.
-    scores_entry: VecDeque<ScoresEntry>,
+    scores_entries: VecDeque<ScoresEntry>,
 }
 
 /// This is used by the commit rule to figure out the next commit leaders.
@@ -77,9 +77,9 @@ pub(crate) struct NextCommitLeaderSchedule {
     pub(crate) next_commit_index: CommitIndex,
     // Minimum round of the next commit leader.
     pub(crate) min_next_leader_round: Round,
-    // Number of leaders to select.
+    // Number of leaders to select per round.
     pub(crate) num_leaders: usize,
-    // Allowed leaders to be selected from.
+    // Authorities allowed to be leaders.
     pub(crate) allowed_leaders: Vec<AuthorityIndex>,
 }
 
@@ -91,13 +91,15 @@ struct ScoresEntry {
     // by AuthorityIndex. Retained so eviction can subtract from
     // `total_scores_per_authority`.
     score_contributions: Vec<u64>,
-    // Number of round-r leader blocks in the scored commit. Retained so
+    // Number of leader blocks in the scored commit. Retained so
     // eviction can subtract from `total_num_leaders`.
     num_leaders: usize,
     // `Σ stake(leader_authors)` for the scored commit. Retained so eviction
     // can subtract from `total_leader_stakes`.
     leader_stakes: u64,
 }
+
+const MAX_PENDING_COMMITS: usize = 3;
 
 impl LeaderScheduleV3 {
     /// Constructs a `LeaderScheduleV3`.
@@ -145,7 +147,7 @@ impl LeaderScheduleV3 {
             total_num_leaders: 0,
             total_leader_stakes: 0,
             pending_commits: VecDeque::with_capacity(3),
-            scores_entry: VecDeque::with_capacity(running_length),
+            scores_entries: VecDeque::with_capacity(running_length),
         }
     }
 
@@ -154,7 +156,7 @@ impl LeaderScheduleV3 {
     /// scoring window plus 3 for the pending commits held before scoring
     /// begins.
     fn replay_length(context: &Context) -> u32 {
-        context.protocol_config.leader_schedule_window_size() + 3
+        context.protocol_config.leader_schedule_window_size() + MAX_PENDING_COMMITS as u32
     }
 
     /// Returns the leader schedule for the next commit.
@@ -248,8 +250,8 @@ impl LeaderScheduleV3 {
     /// evicted. Evicts the oldest entry from the running window if full.
     ///
     /// Architectural contract: consecutive commits must have strictly
-    /// increasing leader rounds. Under that invariant, depth 3 is sufficient
-    /// to bracket both the r+1 voting-block scan and the r+2 voted-block
+    /// increasing leader rounds. Under the invariant, 3 commits are sufficient
+    /// to satisfy both the r+1 voting-block scan and the r+2 certifying-block
     /// scan (some commit in [C-2, C-1, c] satisfies each `>` bound).
     pub(crate) fn add_commit(&mut self, c: CommittedSubDag) {
         // Ensure commits are added in order.
@@ -258,7 +260,7 @@ impl LeaderScheduleV3 {
 
         // Need C-3, C-2, C-1 in pending before producing a score entry.
         // Until then, this is warmup (new instance, new epoch, or recovery).
-        if self.pending_commits.len() < 3 {
+        if self.pending_commits.len() < MAX_PENDING_COMMITS {
             self.pending_commits.push_back(c);
             self.report_metrics();
             return;
@@ -267,9 +269,9 @@ impl LeaderScheduleV3 {
         let c_minus_3 = &self.pending_commits[0];
         let c_minus_2 = &self.pending_commits[1];
         let c_minus_1 = &self.pending_commits[2];
-        let r = c_minus_3.leader.round;
-        let vote_round = r + 1;
-        let voted_round = r + 2;
+        let leader_round = c_minus_3.leader.round;
+        let vote_round = leader_round + 1;
+        let certify_round = leader_round + 2;
 
         // Architectural invariant check. Depth 3 is only enough to bracket
         // both scan ranges if consecutive commits have strictly increasing
@@ -291,26 +293,27 @@ impl LeaderScheduleV3 {
         let leader_refs: BTreeSet<BlockRef> = c_minus_3
             .blocks
             .iter()
-            .filter(|b| b.round() == r)
+            .filter(|b| b.round() == leader_round)
             .map(|b| b.reference())
             .collect();
 
         // C-3's leader is by construction in C-3.blocks at round r, so it
         // must show up in leader_refs. A failure here points at an
-        // upstream-corrupted CommittedSubDag, not a bug in this code.
+        // malformed CommittedSubDag.
+        assert!(!leader_refs.is_empty());
         assert!(
             leader_refs.contains(&c_minus_3.leader),
-            "C-3's leader {:?} missing from its own round-{} leader blocks",
+            "C-3's leader {} missing from its own leader blocks {:?}",
             c_minus_3.leader,
-            r,
+            leader_refs,
         );
 
-        // Walk [C-2, C-1, c] up to and including the first commit whose
+        // Walk [C-2, C-1, C] up to and including the first commit whose
         // leader round exceeds each bound.
         let voting_commits =
             Self::scan_commits_until_leader_round_above(&self.pending_commits, &c, vote_round);
-        let voted_commits =
-            Self::scan_commits_until_leader_round_above(&self.pending_commits, &c, voted_round);
+        let certifying_commits =
+            Self::scan_commits_until_leader_round_above(&self.pending_commits, &c, certify_round);
 
         // Group r+1 voting blocks by author; len() != 1 detects equivocation.
         let mut voting_blocks_by_author: BTreeMap<AuthorityIndex, Vec<&VerifiedBlock>> =
@@ -325,67 +328,68 @@ impl LeaderScheduleV3 {
                 }
             }
         }
-        let mut voted_blocks_at_r_plus_2: Vec<&VerifiedBlock> = Vec::new();
-        for cmt in &voted_commits {
+        let mut certifying_blocks: Vec<&VerifiedBlock> = Vec::new();
+        for cmt in &certifying_commits {
             for b in &cmt.blocks {
-                if b.round() == voted_round {
-                    voted_blocks_at_r_plus_2.push(b);
+                if b.round() == certify_round {
+                    certifying_blocks.push(b);
                 }
             }
         }
 
         let mut score_contributions = vec![0u64; self.context.committee.size()];
-        for (a, a_voting_blocks) in &voting_blocks_by_author {
+        for (a, voting_blocks) in &voting_blocks_by_author {
             // Equivocation: more than one r+1 block from A → score[A] = 0.
-            if a_voting_blocks.len() != 1 {
+            if voting_blocks.len() != 1 {
                 continue;
             }
-            let a_voting = a_voting_blocks[0];
+            let voting_block = voting_blocks[0];
 
-            // voting_stake[A]: distinct B authorities whose round-r block
+            // voted_for_stake[A]: distinct P authorities whose round-r block
             // in C-3 is an ancestor of A's voting block.
-            let mut bs = BTreeSet::<AuthorityIndex>::new();
-            for anc in a_voting.ancestors() {
+            let mut ps = BTreeSet::<AuthorityIndex>::new();
+            for anc in voting_block.ancestors() {
                 if leader_refs.contains(anc) {
-                    bs.insert(anc.author);
+                    ps.insert(anc.author);
                 }
             }
-            let voting_stake: u64 = bs
+            let voted_for_stake: u64 = ps
                 .into_iter()
                 .map(|i| self.context.committee.stake(i))
                 .sum();
-            // Product would be 0 anyway; skip the voted-block scan.
-            if voting_stake == 0 {
+            // Product would be 0 anyway; skip the certifying-block scan.
+            if voted_for_stake == 0 {
                 continue;
             }
 
-            // voted_stake[A]: distinct D authorities whose r+2 block has
-            // A's voting block as an ancestor.
-            let a_ref = a_voting.reference();
-            let mut ds = BTreeSet::<AuthorityIndex>::new();
-            for d_block in &voted_blocks_at_r_plus_2 {
-                if d_block.ancestors().contains(&a_ref) {
-                    ds.insert(d_block.author());
+            // certified_by_stake[A]: distinct Q authorities whose r+2 block
+            // certifies A's voting block (has it as an ancestor).
+            let voting_block_ref = voting_block.reference();
+            let mut qs = BTreeSet::<AuthorityIndex>::new();
+            for q_block in &certifying_blocks {
+                if q_block.ancestors().contains(&voting_block_ref) {
+                    qs.insert(q_block.author());
                 }
             }
-            let voted_stake: u64 = ds
+            let certified_by_stake: u64 = qs
                 .into_iter()
                 .map(|i| self.context.committee.stake(i))
                 .sum();
 
-            score_contributions[a.value()] = voting_stake.checked_mul(voted_stake).unwrap();
+            score_contributions[a.value()] =
+                voted_for_stake.checked_mul(certified_by_stake).unwrap();
         }
 
         let num_leaders = leader_refs.len();
         let leader_stakes: u64 = leader_refs
             .iter()
-            .map(|br| self.context.committee.stake(br.author))
+            .map(|block_ref| self.context.committee.stake(block_ref.author))
             .sum();
 
         // All inputs validated and computed; eviction can now happen
         // immediately before pushing the new entry.
-        while self.scores_entry.len() >= self.running_length() {
-            let evicted = self.scores_entry.pop_front().expect("non empty");
+        while self.scores_entries.len() >= self.running_length() {
+            let evicted = self.scores_entries.pop_front().expect("non empty");
             tracing::trace!(
                 "LeaderScheduleV3 evicting scored commit {} from running window",
                 evicted.commit_ref
@@ -412,7 +416,7 @@ impl LeaderScheduleV3 {
         }
         self.total_num_leaders = self.total_num_leaders.checked_add(num_leaders).unwrap();
         self.total_leader_stakes = self.total_leader_stakes.checked_add(leader_stakes).unwrap();
-        self.scores_entry.push_back(ScoresEntry {
+        self.scores_entries.push_back(ScoresEntry {
             commit_ref: c_minus_3.commit_ref,
             score_contributions,
             num_leaders,
@@ -426,18 +430,9 @@ impl LeaderScheduleV3 {
         self.report_metrics();
     }
 
-    /// Walks `pending.iter().skip(1)` followed by the new commit `c`,
-    /// returning every commit up to and **including** the first one whose
+    /// Walks commits [C-2, C-1, C] in order.
+    /// Returning every commit up to and **including** the first one whose
     /// leader round is strictly greater than `upper`.
-    ///
-    /// The trailing commit is the inclusive sentinel: its subdag may carry
-    /// blocks at rounds ≤ `upper` as ancestors of its own leader, so the
-    /// caller must search it. Termination is asserted to land on the
-    /// sentinel — never by exhausting the iterator — because the helper's
-    /// promise is "you got the inclusive-bounded scan you asked for". When
-    /// called from `add_commit` under the strictly-increasing-leader-rounds
-    /// invariant, this terminates on a commit in `[pending[1], pending[2],
-    /// c]`; a failure points at corruption upstream.
     fn scan_commits_until_leader_round_above<'a>(
         pending: &'a VecDeque<CommittedSubDag>,
         c: &'a CommittedSubDag,
@@ -454,7 +449,7 @@ impl LeaderScheduleV3 {
             out.last()
                 .map(|cmt| cmt.leader.round > upper)
                 .unwrap_or(false),
-            "scan must end on a sentinel commit with leader.round > {upper}; \
+            "scan must end on a commit with leader.round > {upper}; \
              strictly-increasing-leader-rounds invariant violated upstream",
         );
         out
@@ -462,7 +457,7 @@ impl LeaderScheduleV3 {
 
     /// Snapshot of the running per-authority scores.
     pub(crate) fn current_reputation_scores(&self) -> ReputationScores {
-        let commit_range = match (self.scores_entry.front(), self.scores_entry.back()) {
+        let commit_range = match (self.scores_entries.front(), self.scores_entries.back()) {
             (Some(front), Some(back)) => {
                 CommitRange::new(front.commit_ref.index..=back.commit_ref.index)
             }
@@ -504,10 +499,13 @@ impl LeaderScheduleV3 {
                 .with_label_values(&[hostname])
                 .set(normalized);
         }
-        if let Some(last) = self.scores_entry.back() {
+        if let Some(last) = self.scores_entries.back() {
             metrics
                 .leader_schedule_last_num_leaders
                 .set(last.num_leaders as i64);
+            metrics
+                .leader_schedule_average_num_leaders
+                .set(self.average_num_leaders());
         }
     }
 
@@ -517,25 +515,19 @@ impl LeaderScheduleV3 {
 
     /// Average number of leader-round blocks per scored commit in the current
     /// running window. Returns 0.0 when no commits have been scored yet.
-    #[cfg(test)]
     fn average_num_leaders(&self) -> f64 {
-        if self.scores_entry.is_empty() {
+        if self.scores_entries.is_empty() {
             0.0
         } else {
-            self.total_num_leaders as f64 / self.scores_entry.len() as f64
+            self.total_num_leaders as f64 / self.scores_entries.len() as f64
         }
     }
 
-    /// Average per-commit leader-stakes contribution
-    /// (`Σ stake(leader_authors)`) across the current running window.
-    /// Returns 0.0 when no commits have been scored yet.
+    /// Running sum of `Σ stake(leader_authors)` across the scored commits in
+    /// the current window.
     #[cfg(test)]
-    fn average_leader_stakes(&self) -> f64 {
-        if self.scores_entry.is_empty() {
-            0.0
-        } else {
-            self.total_leader_stakes as f64 / self.scores_entry.len() as f64
-        }
+    pub(crate) fn total_leader_stakes(&self) -> u64 {
+        self.total_leader_stakes
     }
 
     #[cfg(test)]
@@ -544,8 +536,8 @@ impl LeaderScheduleV3 {
     }
 
     #[cfg(test)]
-    pub(crate) fn scores_entry_len(&self) -> usize {
-        self.scores_entry.len()
+    pub(crate) fn scores_entries_len(&self) -> usize {
+        self.scores_entries.len()
     }
 
     #[cfg(test)]
@@ -615,10 +607,10 @@ mod tests {
         let context = setup(4);
         let schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
-        assert_eq!(schedule.scores_entry_len(), 0);
+        assert_eq!(schedule.scores_entries_len(), 0);
         assert_eq!(schedule.pending_commits_len(), 0);
         assert_eq!(schedule.average_num_leaders(), 0.0);
-        assert_eq!(schedule.average_leader_stakes(), 0.0);
+        assert_eq!(schedule.total_leader_stakes(), 0);
     }
 
     #[tokio::test]
@@ -631,19 +623,19 @@ mod tests {
         let leader1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, leader1.reference(), vec![leader1.clone()]));
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
-        assert_eq!(schedule.scores_entry_len(), 0);
+        assert_eq!(schedule.scores_entries_len(), 0);
         assert_eq!(schedule.pending_commits_len(), 1);
 
         let leader2 = make_block(2, 1, vec![leader1.reference()]);
         schedule.add_commit(make_commit(2, leader2.reference(), vec![leader2.clone()]));
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
-        assert_eq!(schedule.scores_entry_len(), 0);
+        assert_eq!(schedule.scores_entries_len(), 0);
         assert_eq!(schedule.pending_commits_len(), 2);
 
         let leader3 = make_block(3, 2, vec![leader2.reference()]);
         schedule.add_commit(make_commit(3, leader3.reference(), vec![leader3.clone()]));
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
-        assert_eq!(schedule.scores_entry_len(), 0);
+        assert_eq!(schedule.scores_entries_len(), 0);
         assert_eq!(schedule.pending_commits_len(), 3);
     }
 
@@ -652,8 +644,8 @@ mod tests {
         // 4 commits with strictly increasing leader rounds (1, 2, 3, 4).
         // C1 (the C-3-equivalent when scoring on C4) carries multiple round-1
         // leader blocks, exercising "leader_refs = all round-r blocks in C-3".
-        // Voting blocks live at round 2 in C2, voted blocks at round 3 in C3,
-        // and C4 acts as the > r+2 sentinel.
+        // Voting blocks live at round 2 in C2, certifying blocks at round 3 in
+        // C3, and C4 acts as the > r+2 sentinel.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -675,27 +667,27 @@ mod tests {
         schedule.add_commit(make_commit(2, v0.reference(), vec![v0.clone(), v2.clone()]));
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
 
-        // C3: round-3 voted block d1 (auth 1) links to v0 and v2.
-        let d1 = make_block(3, 1, vec![v0.reference(), v2.reference()]);
-        schedule.add_commit(make_commit(3, d1.reference(), vec![d1.clone()]));
+        // C3: round-3 certifying block q1 (auth 1) certifies v0 and v2.
+        let q1 = make_block(3, 1, vec![v0.reference(), v2.reference()]);
+        schedule.add_commit(make_commit(3, q1.reference(), vec![q1.clone()]));
 
-        // C4: leader at round 4. Add a round-3 block d3 (auth 3) linking to v0
+        // C4: leader at round 4. Add a round-3 block q3 (auth 3) certifying v0
         // only — exercises "C4 (the inclusive r+2 sentinel) is searched too".
-        let d3 = make_block(3, 3, vec![v0.reference()]);
-        let lead4 = make_block(4, 0, vec![d1.reference()]);
+        let q3 = make_block(3, 3, vec![v0.reference()]);
+        let lead4 = make_block(4, 0, vec![q1.reference()]);
         schedule.add_commit(make_commit(
             4,
             lead4.reference(),
-            vec![lead4.clone(), d3.clone()],
+            vec![lead4.clone(), q3.clone()],
         ));
 
         // Expected:
-        //   A=0: voting={v0}, voting_stake = s0 (links L0_1).
-        //        voted: d1 has v0 ancestor → ds={1}; d3 has v0 ancestor → ds={1,3}.
-        //        voted_stake = s1 + s3.   score[0] = s0 * (s1 + s3).
-        //   A=2: voting={v2}, voting_stake = s0 + s1 (links L0_1, L1_1).
-        //        voted: d1 has v2 → ds={1}; d3 doesn't → ds stays {1}.
-        //        voted_stake = s1.        score[2] = (s0 + s1) * s1.
+        //   A=0: voting={v0}, voted_for_stake = s0 (links L0_1).
+        //        certifiers: q1 has v0 ancestor → qs={1}; q3 has v0 ancestor → qs={1,3}.
+        //        certified_by_stake = s1 + s3.   score[0] = s0 * (s1 + s3).
+        //   A=2: voting={v2}, voted_for_stake = s0 + s1 (links L0_1, L1_1).
+        //        certifiers: q1 has v2 → qs={1}; q3 doesn't → qs stays {1}.
+        //        certified_by_stake = s1.        score[2] = (s0 + s1) * s1.
         //   A=1, A=3: no round-2 voting block → 0.
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
@@ -704,12 +696,13 @@ mod tests {
             schedule.total_scores_per_authority(),
             &[s0 * (s1 + s3), 0, (s0 + s1) * s1, 0]
         );
-        assert_eq!(schedule.scores_entry_len(), 1);
+        assert_eq!(schedule.scores_entries_len(), 1);
         assert_eq!(schedule.pending_commits_len(), 3);
         // C-3 (commit 1) has 2 leader-round blocks (auths 0 and 1) → average
-        // num_leaders=2, average leader stake sum = s0 + s1.
+        // num_leaders=2, single scored entry contributes (s0 + s1) to the
+        // running total leader-stake.
         assert_eq!(schedule.average_num_leaders(), 2.0);
-        assert_eq!(schedule.average_leader_stakes(), (s0 + s1) as f64);
+        assert_eq!(schedule.total_leader_stakes(), s0 + s1);
     }
 
     #[tokio::test]
@@ -746,11 +739,11 @@ mod tests {
         }
         let after_6 = schedule.total_scores_per_authority().to_vec();
         // Window full: scored entries for C1, C2, C3.
-        assert_eq!(schedule.scores_entry_len(), 3);
+        assert_eq!(schedule.scores_entries_len(), 3);
 
         // Per-commit contribution to authority A in this uniform chain:
-        //   voting_stake[A] = s0 + s1 (A's r+1 voting block links both leaders),
-        //   voted_stake[A]  = s0 + s1 (both r+2 blocks link A's voting block).
+        //   voted_for_stake[A]    = s0 + s1 (A's r+1 voting block links both leaders),
+        //   certified_by_stake[A] = s0 + s1 (both r+2 blocks certify A's voting block).
         // → per_commit = (s0 + s1)^2 for authorities 0 and 1; 0 for 2 and 3.
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
@@ -758,16 +751,17 @@ mod tests {
         assert_eq!(after_6, vec![3 * per_commit, 3 * per_commit, 0, 0]);
 
         schedule.add_commit(commit(7, &blocks_by_round));
-        assert_eq!(schedule.scores_entry_len(), 3);
+        assert_eq!(schedule.scores_entries_len(), 3);
         // C1's entry was evicted and C4's entry added; identical deltas leave
         // totals unchanged. Had eviction not subtracted, totals would be
         // 4 * per_commit.
         assert_eq!(schedule.total_scores_per_authority().to_vec(), after_6);
 
         // Each scored C-3 has exactly 2 leader-round blocks from auths 0/1;
-        // average_num_leaders=2.0 and average leader-stake sum = s0 + s1.
+        // average_num_leaders=2.0 and the running leader-stake total is
+        // 3 entries × (s0 + s1) per commit.
         assert_eq!(schedule.average_num_leaders(), 2.0);
-        assert_eq!(schedule.average_leader_stakes(), (s0 + s1) as f64);
+        assert_eq!(schedule.total_leader_stakes(), 3 * (s0 + s1));
     }
 
     #[tokio::test]
@@ -932,7 +926,7 @@ mod tests {
         }
         // 10 commits → score entries for C1..C7 (7 entries), capped at
         // running_length=5 (entries for C3..C7); pending = [C8, C9, C10].
-        assert_eq!(live.scores_entry_len(), 5);
+        assert_eq!(live.scores_entries_len(), 5);
         assert_eq!(live.pending_commits_len(), 3);
 
         // Recovery path: replay only the last `running_length + 3 = 8`
@@ -949,13 +943,10 @@ mod tests {
             live.total_scores_per_authority(),
             replayed.total_scores_per_authority()
         );
-        assert_eq!(live.scores_entry_len(), replayed.scores_entry_len());
+        assert_eq!(live.scores_entries_len(), replayed.scores_entries_len());
         assert_eq!(live.pending_commits_len(), replayed.pending_commits_len());
         assert_eq!(live.average_num_leaders(), replayed.average_num_leaders());
-        assert_eq!(
-            live.average_leader_stakes(),
-            replayed.average_leader_stakes()
-        );
+        assert_eq!(live.total_leader_stakes(), replayed.total_leader_stakes());
         // Selection is also seeded off the same pending commit, so the
         // authority ordering must match.
         let live_next = live.next_commit_leader_schedule();
@@ -989,8 +980,8 @@ mod tests {
     async fn test_authority_with_no_votes_scores_zero() {
         // Score-zero comes from two distinct paths under the new rule:
         //   (a) no r+1 voting block from A → A skipped entirely.
-        //   (b) A has a voting block but no r+2 block links it →
-        //       voted_stake = 0, multiplicative score = 0.
+        //   (b) A has a voting block but no r+2 block certifies it →
+        //       certified_by_stake = 0, multiplicative score = 0.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1009,19 +1000,20 @@ mod tests {
         let v1 = make_block(2, 1, vec![l1_1.reference()]);
         schedule.add_commit(make_commit(2, v0.reference(), vec![v0.clone(), v1.clone()]));
 
-        // C3: round-3 voted block d_to_v0 links v0 only — leaves v1 unvoted.
-        let d_to_v0 = make_block(3, 1, vec![v0.reference()]);
-        schedule.add_commit(make_commit(3, d_to_v0.reference(), vec![d_to_v0.clone()]));
+        // C3: round-3 certifying block q_to_v0 certifies v0 only — leaves v1
+        // uncertified.
+        let q_to_v0 = make_block(3, 1, vec![v0.reference()]);
+        schedule.add_commit(make_commit(3, q_to_v0.reference(), vec![q_to_v0.clone()]));
 
         // C4: round-4 leader (the > r+2 sentinel for scoring C1).
-        let l0_4 = make_block(4, 0, vec![d_to_v0.reference()]);
+        let l0_4 = make_block(4, 0, vec![q_to_v0.reference()]);
         schedule.add_commit(make_commit(4, l0_4.reference(), vec![l0_4.clone()]));
 
         // Expected:
-        //   A=0: voting={v0}, voting_stake=s0; voted from d_to_v0 → ds={1},
-        //        voted_stake=s1.   score[0] = s0 * s1.
-        //   A=1: voting={v1}, voting_stake=s1; nothing links v1 → voted_stake=0.
-        //        score[1] = 0 (multiplicative-zero arm).
+        //   A=0: voting={v0}, voted_for_stake=s0; certifiers from q_to_v0 → qs={1},
+        //        certified_by_stake=s1.   score[0] = s0 * s1.
+        //   A=1: voting={v1}, voted_for_stake=s1; nothing certifies v1 →
+        //        certified_by_stake=0. score[1] = 0 (multiplicative-zero arm).
         //   A=2, A=3: no voting block → 0 (skipped arm).
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
@@ -1032,11 +1024,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_voting_range_includes_r_plus_1_sentinel_only_through_first_above() {
+    async fn test_voting_scan_excludes_blocks_past_sentinel() {
         // 4 commits with strictly increasing leader rounds (1, 2, 3, 4).
-        // When scoring C1: vote_round=2, voted_round=3.
-        //   voting_commits scan stops at C3 (leader.round=3 > 2): [C2, C3].
-        //   voted_commits  scan stops at C4 (leader.round=4 > 3): [C2, C3, C4].
+        // When scoring C1: vote_round=2, certify_round=3.
+        //   voting_commits    scan stops at C3 (leader.round=3 > 2): [C2, C3].
+        //   certifying_commits scan stops at C4 (leader.round=4 > 3): [C2, C3, C4].
         //
         // Plant a round-2 voting block in C3 (inside the voting range) AND a
         // sibling round-2 block from the same author L1_2_in_C4 in C4
@@ -1074,10 +1066,11 @@ mod tests {
 
         // Expected (correct bound):
         //   voting_blocks_by_author = {0: [l0_2], 1: [l1_2_in_c3]}.
-        //   A=0: voting_stake=s0, voted_stake: l0_3 has l0_2 ancestor → ds={0},
-        //        voted_stake=s0. score[0] = s0*s0.
-        //   A=1: voting_stake=s0 (l1_2_in_c3 → l0_1), voted_stake: l0_3 has
-        //        l1_2_in_c3 ancestor → ds={0}. voted_stake=s0. score[1] = s0*s0.
+        //   A=0: voted_for_stake=s0, certifiers: l0_3 has l0_2 ancestor → qs={0},
+        //        certified_by_stake=s0. score[0] = s0*s0.
+        //   A=1: voted_for_stake=s0 (l1_2_in_c3 → l0_1), certifiers: l0_3 has
+        //        l1_2_in_c3 ancestor → qs={0}. certified_by_stake=s0.
+        //        score[1] = s0*s0.
         // If C4 were scanned for r+1, auth 1 would have two voting blocks → 0.
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         assert_eq!(schedule.total_scores_per_authority()[0], s0 * s0);
@@ -1087,11 +1080,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_voted_range_includes_inclusive_r_plus_2_sentinel() {
-        // 4 commits with leader rounds 1, 2, 3, 4. When scoring C1, the voted
-        // scan range is [C2, C3, C4] — C4 is the >r+2=3 inclusive sentinel.
-        // Place a round-3 block in C4 (as ancestor of C4's round-4 leader)
-        // and verify it contributes to voted_stake.
+    async fn test_certifying_scan_includes_sentinel_block() {
+        // 4 commits with leader rounds 1, 2, 3, 4. When scoring C1, the
+        // certifying scan range is [C2, C3, C4] — C4 is the >r+2=3 inclusive
+        // sentinel. Place a round-3 block in C4 (as ancestor of C4's round-4
+        // leader) and verify it contributes to certified_by_stake.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1105,8 +1098,8 @@ mod tests {
         schedule.add_commit(make_commit(3, l0_3.reference(), vec![l0_3.clone()]));
 
         // C4: leader at round 4, plus a round-3 block from auth 2 carried as
-        // an ancestor. The round-3 block links to l0_2, so it must show up in
-        // voted_stake[0] alongside l0_3.
+        // an ancestor. The round-3 block certifies l0_2, so it must show up
+        // in certified_by_stake[0] alongside l0_3.
         let late_3 = make_block(3, 2, vec![l0_2.reference()]);
         let l0_4 = make_block(4, 0, vec![l0_3.reference(), late_3.reference()]);
         schedule.add_commit(make_commit(
@@ -1116,9 +1109,9 @@ mod tests {
         ));
 
         // Expected:
-        //   A=0: voting={l0_2}, voting_stake=s0.
-        //        voted blocks at round 3 in [C2, C3, C4] = {l0_3, late_3}; both
-        //        link l0_2 → ds={0, 2}, voted_stake = s0 + s2.
+        //   A=0: voting={l0_2}, voted_for_stake=s0.
+        //        certifying blocks at round 3 in [C2, C3, C4] = {l0_3, late_3};
+        //        both certify l0_2 → qs={0, 2}, certified_by_stake = s0 + s2.
         //        score[0] = s0 * (s0 + s2).
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s2 = context.committee.stake(AuthorityIndex::new_for_test(2));
@@ -1128,9 +1121,9 @@ mod tests {
     #[tokio::test]
     async fn test_round_skip_collapses_voting_range() {
         // 4 commits with leader rounds 1, 3, 4, 5 (round 2 skipped). When
-        // scoring C1: r=1, vote_round=2, voted_round=3.
-        //   voting_commits: starts at C2 (leader.round=3 > 2) → range = [C2].
-        //   voted_commits:  C2 (3) ≤ 3 ok; C3 (4) > 3 stop → range = [C2, C3].
+        // scoring C1: r=1, vote_round=2, certify_round=3.
+        //   voting_commits:    starts at C2 (leader.round=3 > 2) → range=[C2].
+        //   certifying_commits: C2 (3) ≤ 3 ok; C3 (4) > 3 stop → range=[C2, C3].
         //
         // Plant a round-2 block in C3 (auth 2) — outside the voting range,
         // must NOT contribute. l0_3 (in C2) links to it so that, IF the bound
@@ -1171,8 +1164,8 @@ mod tests {
         schedule.add_commit(make_commit(4, l0_5.reference(), vec![l0_5.clone()]));
 
         // Expected:
-        //   A=1: voting_stake=s0 (l1_2 → l0_1). voted: l0_3 has l1_2 ancestor →
-        //        ds={0}. voted_stake=s0. score[1] = s0*s0.
+        //   A=1: voted_for_stake=s0 (l1_2 → l0_1). certifiers: l0_3 has l1_2
+        //        ancestor → qs={0}. certified_by_stake=s0. score[1] = s0*s0.
         //   A=2: NOT scanned (l2_2_in_c3 is in C3, which is not in voting range).
         //        score[2] = 0. If the bound were broken, score[2] would be
         //        s0*s0 (l2_2_in_c3 → l0_1, and l0_3 has l2_2_in_c3 ancestor).
@@ -1187,7 +1180,7 @@ mod tests {
     async fn test_c_minus_3_with_multiple_round_r_leaders() {
         // C-3 (= C1) packs three round-1 leader blocks (auths 0, 1, 2), so
         // leader_refs is a multi-element set. A=3's voting block links all
-        // three; voting_stake[3] must include all three stakes.
+        // three; voted_for_stake[3] must include all three stakes.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1208,17 +1201,17 @@ mod tests {
         );
         schedule.add_commit(make_commit(2, v3.reference(), vec![v3.clone()]));
 
-        // A=0 produces a round-3 voted block linking v3.
-        let d0 = make_block(3, 0, vec![v3.reference()]);
-        schedule.add_commit(make_commit(3, d0.reference(), vec![d0.clone()]));
+        // A=0 produces a round-3 certifying block (q0) certifying v3.
+        let q0 = make_block(3, 0, vec![v3.reference()]);
+        schedule.add_commit(make_commit(3, q0.reference(), vec![q0.clone()]));
 
-        let l0_4 = make_block(4, 0, vec![d0.reference()]);
+        let l0_4 = make_block(4, 0, vec![q0.reference()]);
         schedule.add_commit(make_commit(4, l0_4.reference(), vec![l0_4.clone()]));
 
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
         let s2 = context.committee.stake(AuthorityIndex::new_for_test(2));
-        // voting_stake[3] = s0 + s1 + s2; voted_stake[3] = s0.
+        // voted_for_stake[3] = s0 + s1 + s2; certified_by_stake[3] = s0.
         assert_eq!(
             schedule.total_scores_per_authority()[3],
             (s0 + s1 + s2) * s0
@@ -1246,26 +1239,26 @@ mod tests {
             vec![v0_a.clone(), v0_b.clone(), v1.clone()],
         ));
 
-        // C3: round-3 block from auth 0 linking v1 (so voted_stake[1] > 0).
-        let d = make_block(3, 0, vec![v1.reference()]);
-        schedule.add_commit(make_commit(3, d.reference(), vec![d.clone()]));
+        // C3: round-3 block from auth 0 certifying v1 (so certified_by_stake[1] > 0).
+        let q = make_block(3, 0, vec![v1.reference()]);
+        schedule.add_commit(make_commit(3, q.reference(), vec![q.clone()]));
 
-        let l0_4 = make_block(4, 0, vec![d.reference()]);
+        let l0_4 = make_block(4, 0, vec![q.reference()]);
         schedule.add_commit(make_commit(4, l0_4.reference(), vec![l0_4.clone()]));
 
         // A=0 has two round-2 blocks → equivocation → score=0.
-        // A=1: voting_stake=s0, voted_stake=s0 → score=s0*s0.
+        // A=1: voted_for_stake=s0, certified_by_stake=s0 → score=s0*s0.
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         assert_eq!(schedule.total_scores_per_authority()[0], 0);
         assert_eq!(schedule.total_scores_per_authority()[1], s0 * s0);
     }
 
     #[tokio::test]
-    async fn test_score_is_product_of_voting_and_voted_stake() {
+    async fn test_score_is_product_of_voted_for_and_certified_by_stake() {
         // 4 authorities. A=0's voting block links {auth 1, auth 2} round-1
-        // leader blocks (voting_stake = s1 + s2); two distinct r+2 blocks
-        // from auths 1 and 3 link A=0's voting block (voted_stake = s1 + s3).
-        // Assert the exact product.
+        // leader blocks (voted_for_stake = s1 + s2); two distinct r+2 blocks
+        // from auths 1 and 3 certify A=0's voting block
+        // (certified_by_stake = s1 + s3). Assert the exact product.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1280,15 +1273,15 @@ mod tests {
         let v0 = make_block(2, 0, vec![l1_1.reference(), l2_1.reference()]);
         schedule.add_commit(make_commit(2, v0.reference(), vec![v0.clone()]));
 
-        let d1 = make_block(3, 1, vec![v0.reference()]);
-        schedule.add_commit(make_commit(3, d1.reference(), vec![d1.clone()]));
+        let q1 = make_block(3, 1, vec![v0.reference()]);
+        schedule.add_commit(make_commit(3, q1.reference(), vec![q1.clone()]));
 
-        let d3 = make_block(3, 3, vec![v0.reference()]);
-        let l_4 = make_block(4, 0, vec![d1.reference(), d3.reference()]);
+        let q3 = make_block(3, 3, vec![v0.reference()]);
+        let l_4 = make_block(4, 0, vec![q1.reference(), q3.reference()]);
         schedule.add_commit(make_commit(
             4,
             l_4.reference(),
-            vec![l_4.clone(), d3.clone()],
+            vec![l_4.clone(), q3.clone()],
         ));
 
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
@@ -1301,12 +1294,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_voting_or_voted_stake_yields_zero() {
+    async fn test_zero_voted_for_or_certified_by_stake_yields_zero() {
         // Two zero-product paths under one fixture:
-        //   (a) A=1's voting block links no leader → voting_stake=0,
+        //   (a) A=1's voting block links no leader → voted_for_stake=0,
         //       short-circuit skip.
-        //   (b) A=0's voting block links a leader, but no r+2 block links
-        //       back → voted_stake=0 → multiplicative zero.
+        //   (b) A=0's voting block links a leader, but no r+2 block certifies
+        //       it → certified_by_stake=0 → multiplicative zero.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1321,7 +1314,7 @@ mod tests {
             vec![v0.clone(), v1_no_leader.clone()],
         ));
 
-        // C3: round-3 leader doesn't link v0 (so voted_stake[0] = 0).
+        // C3: round-3 leader doesn't certify v0 (so certified_by_stake[0] = 0).
         let l0_3 = make_block(3, 0, vec![]);
         schedule.add_commit(make_commit(3, l0_3.reference(), vec![l0_3.clone()]));
 
@@ -1332,10 +1325,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_repeated_d_authority_counts_once() {
-        // Authority 1 produces two distinct round-3 voted blocks (in C3 and
-        // C4) that both link A=0's voting block. voted_stake[0] must include
-        // stake(1) exactly once.
+    async fn test_repeated_q_authority_counts_once() {
+        // Authority 1 produces two distinct round-3 certifying blocks (in C3
+        // and C4) that both certify A=0's voting block. certified_by_stake[0]
+        // must include stake(1) exactly once.
         let context = setup(4);
         let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
 
@@ -1345,21 +1338,21 @@ mod tests {
         let v0 = make_block(2, 0, vec![l0_1.reference()]);
         schedule.add_commit(make_commit(2, v0.reference(), vec![v0.clone()]));
 
-        let d1_a = make_block(3, 1, vec![v0.reference()]);
-        schedule.add_commit(make_commit(3, d1_a.reference(), vec![d1_a.clone()]));
+        let q1_a = make_block(3, 1, vec![v0.reference()]);
+        schedule.add_commit(make_commit(3, q1_a.reference(), vec![q1_a.clone()]));
 
-        // Distinct second round-3 block from auth 1 — both link v0, distinct
-        // refs because of the extra l0_1 ancestor.
-        let d1_b = make_block(3, 1, vec![v0.reference(), l0_1.reference()]);
-        let l_4 = make_block(4, 0, vec![d1_a.reference(), d1_b.reference()]);
+        // Distinct second round-3 block from auth 1 — both certify v0,
+        // distinct refs because of the extra l0_1 ancestor.
+        let q1_b = make_block(3, 1, vec![v0.reference(), l0_1.reference()]);
+        let l_4 = make_block(4, 0, vec![q1_a.reference(), q1_b.reference()]);
         schedule.add_commit(make_commit(
             4,
             l_4.reference(),
-            vec![l_4.clone(), d1_b.clone()],
+            vec![l_4.clone(), q1_b.clone()],
         ));
 
-        // Both d1_a and d1_b link v0; auth-1 hits ds twice, but the BTreeSet
-        // dedups → voted_stake = s1 (not 2*s1).
+        // Both q1_a and q1_b certify v0; auth-1 hits qs twice, but the
+        // BTreeSet dedups → certified_by_stake = s1 (not 2*s1).
         let s0 = context.committee.stake(AuthorityIndex::new_for_test(0));
         let s1 = context.committee.stake(AuthorityIndex::new_for_test(1));
         assert_eq!(schedule.total_scores_per_authority()[0], s0 * s1);
