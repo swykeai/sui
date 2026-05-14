@@ -13,7 +13,7 @@ use rand::{SeedableRng, prelude::SliceRandom, rngs::StdRng};
 
 use crate::{
     CommitIndex, CommitRef, CommittedSubDag, DagState,
-    block::{BlockAPI, GENESIS_ROUND, VerifiedBlock},
+    block::{BlockAPI, VerifiedBlock},
     commit::{CommitRange, load_committed_subdag_from_store},
     context::Context,
     leader_scoring::ReputationScores,
@@ -46,7 +46,6 @@ use crate::{
 /// The overall score for A is `score[A] = voted_for_stake[A] * certified_by_stake[A]`.
 pub(crate) struct LeaderScheduleV3 {
     context: Arc<Context>,
-    next_commit_index: CommitIndex,
     // Total scores per authority in the running window, indexed by AuthorityIndex.
     // Each scored commit contributes `voted_for_stake[A] * certified_by_stake[A]`
     // (stake² units) per authority A, summed across the running window.
@@ -79,7 +78,7 @@ pub(crate) struct LeaderScheduleV3 {
 pub(crate) struct NextCommitLeaderSchedule {
     // Index of the next commit.
     pub(crate) next_commit_index: CommitIndex,
-    // Minimum round of the next commit leader.
+    // Informs the committer about the minimum round of the next commit leader.
     pub(crate) min_next_leader_round: Round,
     // Number of leaders to select per round.
     pub(crate) num_leaders: usize,
@@ -116,16 +115,13 @@ impl LeaderScheduleV3 {
         let committee_size = context.committee.size();
         let last_commit_index = dag_state.read().last_commit_index();
         if last_commit_index == 0 {
-            return LeaderScheduleV3::new(context, 1, vec![0; committee_size]);
+            return LeaderScheduleV3::new(context, vec![0; committee_size]);
         }
 
         let replay_count = LeaderScheduleV3::replay_length(&context);
         // Replay maximum replay_count commits, and starting from commit 1 at minimum.
         let replay_start = last_commit_index.saturating_sub(replay_count) + 1;
-        // The first replayed commit's index will be replay_start, so initializing next_commit_index
-        // to replay_start.
-        let mut leader_schedule =
-            LeaderScheduleV3::new(context.clone(), replay_start, vec![0; committee_size]);
+        let mut leader_schedule = LeaderScheduleV3::new(context.clone(), vec![0; committee_size]);
         let store = dag_state.read().store();
         let commits = store
             .scan_commits((replay_start..=last_commit_index).into())
@@ -137,25 +133,41 @@ impl LeaderScheduleV3 {
         leader_schedule
     }
 
-    pub(crate) fn new(
-        context: Arc<Context>,
-        next_commit_index: CommitIndex,
-        total_scores_per_authority: Vec<u64>,
-    ) -> Self {
+    pub(crate) fn new(context: Arc<Context>, total_scores_per_authority: Vec<u64>) -> Self {
         assert_eq!(total_scores_per_authority.len(), context.committee.size());
-        let running_length = context.protocol_config.leader_schedule_window_size() as usize;
+        let window_size = context.protocol_config.leader_schedule_window_size() as usize;
         let mut schedule = Self {
             context,
-            next_commit_index,
             total_scores_per_authority,
             total_num_leaders: 0,
             total_leader_stakes: 0,
             pending_commits: VecDeque::with_capacity(MAX_PENDING_COMMITS),
-            scores_entries: VecDeque::with_capacity(running_length),
+            scores_entries: VecDeque::with_capacity(window_size),
             cached_schedule: NextCommitLeaderSchedule::default(),
         };
         schedule.cached_schedule = schedule.compute_next_commit_leader_schedule();
         schedule
+    }
+
+    /// Index of the next commit to be added — one past the last commit in
+    /// `pending_commits`, or 1 if none have been added yet.
+    pub(crate) fn next_commit_index(&self) -> CommitIndex {
+        self.pending_commits
+            .back()
+            .map(|c| c.commit_ref.index)
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Minimum round the next commit's leader can be at — one past the leader
+    /// round of the last commit in `pending_commits`, or 1 if none have been
+    /// added yet.
+    pub(crate) fn min_next_leader_round(&self) -> Round {
+        self.pending_commits
+            .back()
+            .map(|c| c.leader.round)
+            .unwrap_or(0)
+            + 1
     }
 
     /// Number of recent committed sub-dags that must be replayed on startup
@@ -178,20 +190,14 @@ impl LeaderScheduleV3 {
     }
 
     pub(crate) fn compute_next_commit_leader_schedule(&self) -> NextCommitLeaderSchedule {
-        let min_next_leader_round = self
-            .pending_commits
-            .back()
-            .map(|c| c.leader.round)
-            .unwrap_or(GENESIS_ROUND)
-            + 1;
         let num_leaders = self
             .context
             .protocol_config
             .num_leaders_per_round()
             .unwrap_or(1);
         NextCommitLeaderSchedule {
-            next_commit_index: self.next_commit_index,
-            min_next_leader_round,
+            next_commit_index: self.next_commit_index(),
+            min_next_leader_round: self.min_next_leader_round(),
             num_leaders,
             allowed_leaders: self.select_allowed_leaders_with_fixed_config(),
         }
@@ -266,9 +272,12 @@ impl LeaderScheduleV3 {
     /// to satisfy both the r+1 voting-block scan and the r+2 certifying-block
     /// scan (some commit in [C-2, C-1, c] satisfies each `>` bound).
     pub(crate) fn add_commit(&mut self, c: CommittedSubDag) {
-        // Ensure commits are added in order.
-        assert_eq!(c.commit_ref.index, self.next_commit_index);
-        self.next_commit_index += 1;
+        // Ensure commits are added in order. On the very first call there is
+        // no prior commit to check against; once we have one, every subsequent
+        // commit must be consecutive.
+        if let Some(last) = self.pending_commits.back() {
+            assert_eq!(c.commit_ref.index, last.commit_ref.index + 1);
+        }
 
         // Need C-3, C-2, C-1 in pending before producing a score entry.
         // Until then, this is warmup (new instance, new epoch, or recovery).
@@ -322,13 +331,14 @@ impl LeaderScheduleV3 {
         );
 
         // Walk [C-2, C-1, C] up to and including the first commit whose
-        // leader round exceeds each bound.
+        // leader round exceeds each bound. The cut off is chosen to exclude
+        // blocks that are produced late relative to the current highest round.
         let voting_commits =
             Self::scan_commits_until_leader_round_above(&self.pending_commits, &c, vote_round);
         let certifying_commits =
             Self::scan_commits_until_leader_round_above(&self.pending_commits, &c, certify_round);
 
-        // Group r+1 voting blocks by author; len() != 1 detects equivocation.
+        // Group r+1 voting blocks by author
         let mut voting_blocks_by_author: BTreeMap<AuthorityIndex, Vec<&VerifiedBlock>> =
             BTreeMap::new();
         for cmt in &voting_commits {
@@ -401,7 +411,7 @@ impl LeaderScheduleV3 {
 
         // All inputs validated and computed; eviction can now happen
         // immediately before pushing the new entry.
-        while self.scores_entries.len() >= self.running_length() {
+        while self.scores_entries.len() >= self.window_size() {
             let evicted = self.scores_entries.pop_front().expect("non empty");
             tracing::trace!(
                 "LeaderScheduleV3 evicting scored commit {} from running window",
@@ -451,7 +461,7 @@ impl LeaderScheduleV3 {
             .leader_schedule_update_interval() as CommitIndex;
         let on_boundary = interval == 0
             || self
-                .next_commit_index
+                .next_commit_index()
                 .saturating_sub(1)
                 .is_multiple_of(interval);
         if on_boundary {
@@ -460,13 +470,8 @@ impl LeaderScheduleV3 {
         } else {
             // Off-boundary: only the per-commit fields move; skip the
             // expensive allowed-leaders selection.
-            self.cached_schedule.next_commit_index = self.next_commit_index;
-            self.cached_schedule.min_next_leader_round = self
-                .pending_commits
-                .back()
-                .map(|c| c.leader.round)
-                .unwrap_or(GENESIS_ROUND)
-                + 1;
+            self.cached_schedule.next_commit_index = self.next_commit_index();
+            self.cached_schedule.min_next_leader_round = self.min_next_leader_round();
         }
     }
 
@@ -549,7 +554,7 @@ impl LeaderScheduleV3 {
         }
     }
 
-    fn running_length(&self) -> usize {
+    fn window_size(&self) -> usize {
         self.context.protocol_config.leader_schedule_window_size() as usize
     }
 
@@ -601,15 +606,12 @@ mod tests {
     };
 
     fn setup(committee_size: usize) -> Arc<Context> {
-        setup_with_running_length(committee_size, None)
+        setup_with_window_size(committee_size, None)
     }
 
-    fn setup_with_running_length(
-        committee_size: usize,
-        running_length: Option<u32>,
-    ) -> Arc<Context> {
+    fn setup_with_window_size(committee_size: usize, window_size: Option<u32>) -> Arc<Context> {
         let (mut context, _) = Context::new_for_test(committee_size);
-        if let Some(len) = running_length {
+        if let Some(len) = window_size {
             context
                 .protocol_config
                 .set_leader_schedule_window_size_for_testing(len);
@@ -667,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_state_is_zero() {
         let context = setup(4);
-        let schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
+        let schedule = LeaderScheduleV3::new(context, vec![0; 4]);
         assert_eq!(schedule.total_scores_per_authority(), &[0u64; 4]);
         assert_eq!(schedule.scores_entries_len(), 0);
         assert_eq!(schedule.pending_commits_len(), 0);
@@ -680,7 +682,7 @@ mod tests {
         // The new rule needs C-3, C-2, C-1 in pending before producing the
         // first score entry, so the first three commits are warmup.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context, vec![0; 4]);
 
         let leader1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, leader1.reference(), vec![leader1.clone()]));
@@ -709,7 +711,7 @@ mod tests {
         // Voting blocks live at round 2 in C2, certifying blocks at round 3 in
         // C3, and C4 acts as the > r+2 sentinel.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         // C1: leader = L0_1 (auth 0); blocks include L1_1 too, so leader_refs
         // for C-3 = {L0_1, L1_1}.
@@ -771,13 +773,13 @@ mod tests {
     async fn test_eviction_subtracts_contributions() {
         // Uniform chain: rounds 1..=8, two authorities (0 and 1) producing
         // blocks at each round and linking to both of the previous round's
-        // blocks. With `running_length=3` and the new rule, the first score
+        // blocks. With `window_size=3` and the new rule, the first score
         // entry lands when commit 4 is added, the window fills at commit 6,
         // and commit 7 evicts the earliest entry. Because every scored commit
         // contributes an identical delta, post-eviction totals equal
         // pre-eviction totals — proving eviction is subtracting correctly.
-        let context = setup_with_running_length(4, Some(3));
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let context = setup_with_window_size(4, Some(3));
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let mut blocks_by_round: Vec<Vec<VerifiedBlock>> = Vec::new();
         blocks_by_round.push(vec![make_block(1, 0, vec![]), make_block(1, 1, vec![])]);
@@ -830,18 +832,18 @@ mod tests {
     async fn test_select_returns_next_commit_index_and_requested_count() {
         // With the default threshold disabled, no authority is "bad", so the
         // full randomized order is available and selection returns exactly
-        // `num_leaders` authorities. The returned CommitIndex echoes the one
-        // supplied to `new`.
+        // `num_leaders` authorities. With no pending commits, the returned
+        // CommitIndex is the default 1.
         let (mut ctx, _) = Context::new_for_test(4);
         ctx.protocol_config
             .set_num_leaders_per_round_for_testing(Some(3));
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(0);
         let context = Arc::new(ctx);
-        let schedule = LeaderScheduleV3::new(context, 7, vec![5, 10, 0, 2]);
+        let schedule = LeaderScheduleV3::new(context, vec![5, 10, 0, 2]);
         let next = schedule.compute_next_commit_leader_schedule();
-        assert_eq!(next.next_commit_index, 7);
-        // No pending commits -> min_next_leader_round is GENESIS_ROUND + 1.
+        assert_eq!(next.next_commit_index, 1);
+        // No pending commits -> min_next_leader_round defaults to 1.
         assert_eq!(next.min_next_leader_round, 1);
         assert_eq!(next.num_leaders, 3);
         // Threshold is 0, so every authority is allowed.
@@ -863,7 +865,7 @@ mod tests {
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(30);
         let context = Arc::new(ctx);
-        let schedule = LeaderScheduleV3::new(context.clone(), 1, vec![100, 0, 100, 100]);
+        let schedule = LeaderScheduleV3::new(context.clone(), vec![100, 0, 100, 100]);
 
         let allowed = schedule.select_allowed_leaders_with_fixed_config();
         assert_eq!(allowed.len(), 3);
@@ -881,7 +883,7 @@ mod tests {
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(30);
         let context = Arc::new(ctx);
-        let schedule = LeaderScheduleV3::new(context, 1, vec![10, 0, 1, 2]);
+        let schedule = LeaderScheduleV3::new(context, vec![10, 0, 1, 2]);
 
         let allowed = schedule.select_allowed_leaders_with_fixed_config();
         assert_eq!(allowed.len(), 3);
@@ -899,7 +901,7 @@ mod tests {
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(80);
         let context = Arc::new(ctx);
-        let schedule = LeaderScheduleV3::new(context, 1, vec![10, 0, 1, 2]);
+        let schedule = LeaderScheduleV3::new(context, vec![10, 0, 1, 2]);
 
         let allowed = schedule.select_allowed_leaders_with_fixed_config();
         assert_eq!(allowed, vec![AuthorityIndex::new_for_test(0)]);
@@ -923,7 +925,7 @@ mod tests {
             ctx.protocol_config
                 .set_bad_nodes_stake_threshold_for_testing(30);
             let context = Arc::new(ctx);
-            let schedule = LeaderScheduleV3::new(context, 1, zero_scores.clone());
+            let schedule = LeaderScheduleV3::new(context, zero_scores.clone());
             let allowed = schedule.select_allowed_leaders_with_fixed_config();
             // Sanity: 30% cutoff filters exactly one of four equal-stake authorities.
             assert_eq!(allowed.len(), 3);
@@ -972,7 +974,7 @@ mod tests {
         let commits = make_uniform_chain_commits(23);
 
         // Live path: feed all commits into a fresh schedule starting at index 1.
-        let mut live = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut live = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
         for commit in &commits {
             live.add_commit(commit.clone());
         }
@@ -984,7 +986,7 @@ mod tests {
         let last_commit_index = commits.last().unwrap().commit_ref.index;
         let replay_start = last_commit_index.saturating_sub(replay_count) + 1;
         assert_eq!(replay_start, 5);
-        let mut replayed = LeaderScheduleV3::new(context.clone(), replay_start, vec![0; 4]);
+        let mut replayed = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
         for commit in commits.iter().skip((replay_start - 1) as usize).cloned() {
             replayed.add_commit(commit);
         }
@@ -1022,7 +1024,7 @@ mod tests {
         ctx.protocol_config
             .set_bad_nodes_stake_threshold_for_testing(0);
         let context = Arc::new(ctx);
-        let schedule = LeaderScheduleV3::new(context, 42, vec![1, 2, 3, 4]);
+        let schedule = LeaderScheduleV3::new(context, vec![1, 2, 3, 4]);
         let first = schedule.compute_next_commit_leader_schedule();
         let second = schedule.compute_next_commit_leader_schedule();
         assert_eq!(first.allowed_leaders, second.allowed_leaders);
@@ -1034,7 +1036,7 @@ mod tests {
         ctx.protocol_config
             .set_leader_schedule_update_interval_for_testing(12);
         let context = Arc::new(ctx);
-        let mut schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context, vec![0; 4]);
         let commits = make_uniform_chain_commits(12);
 
         let initial = schedule.next_commit_leader_schedule();
@@ -1073,7 +1075,7 @@ mod tests {
         ctx.protocol_config
             .set_leader_schedule_update_interval_for_testing(0);
         let context = Arc::new(ctx);
-        let mut schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context, vec![0; 4]);
         let commits = make_uniform_chain_commits(2);
 
         schedule.add_commit(commits[0].clone());
@@ -1088,7 +1090,7 @@ mod tests {
         ctx.protocol_config
             .set_leader_schedule_update_interval_for_testing(1);
         let context = Arc::new(ctx);
-        let mut schedule = LeaderScheduleV3::new(context, 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context, vec![0; 4]);
         let commits = make_uniform_chain_commits(2);
 
         schedule.add_commit(commits[0].clone());
@@ -1105,7 +1107,7 @@ mod tests {
         let context = Arc::new(ctx);
         let commits = make_uniform_chain_commits(5);
 
-        let mut live = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut live = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
         for commit in &commits {
             live.add_commit(commit.clone());
         }
@@ -1114,7 +1116,7 @@ mod tests {
         let last_commit_index = commits.last().unwrap().commit_ref.index;
         let replay_start = last_commit_index.saturating_sub(replay_count) + 1;
         assert_eq!(replay_start, 1);
-        let mut replayed = LeaderScheduleV3::new(context, replay_start, vec![0; 4]);
+        let mut replayed = LeaderScheduleV3::new(context, vec![0; 4]);
         for commit in commits {
             replayed.add_commit(commit);
         }
@@ -1133,7 +1135,7 @@ mod tests {
         //   (b) A has a voting block but no r+2 block certifies it →
         //       certified_by_stake = 0, multiplicative score = 0.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         // C1: round-1 leader blocks for authorities 0 and 1.
         let l0_1 = make_block(1, 0, vec![]);
@@ -1187,7 +1189,7 @@ mod tests {
         // by equivocation. Correct behavior: C4 isn't in the voting range, so
         // auth 1 has exactly one voting block (in C3) and score is nonzero.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
@@ -1236,7 +1238,7 @@ mod tests {
         // sentinel. Place a round-3 block in C4 (as ancestor of C4's round-4
         // leader) and verify it contributes to certified_by_stake.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
@@ -1280,7 +1282,7 @@ mod tests {
         // were broken and the block were scanned for r+1, auth 2 would
         // accrue a nonzero score.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
@@ -1332,7 +1334,7 @@ mod tests {
         // leader_refs is a multi-element set. A=3's voting block links all
         // three; voted_for_stake[3] must include all three stakes.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         let l1_1 = make_block(1, 1, vec![]);
@@ -1373,7 +1375,7 @@ mod tests {
         // Authority 0 produces two distinct round-2 voting blocks → score=0.
         // Authority 1 produces exactly one → score follows the formula.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
@@ -1410,7 +1412,7 @@ mod tests {
         // from auths 1 and 3 certify A=0's voting block
         // (certified_by_stake = s1 + s3). Assert the exact product.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l1_1 = make_block(1, 1, vec![]);
         let l2_1 = make_block(1, 2, vec![]);
@@ -1451,7 +1453,7 @@ mod tests {
         //   (b) A=0's voting block links a leader, but no r+2 block certifies
         //       it → certified_by_stake=0 → multiplicative zero.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
@@ -1480,7 +1482,7 @@ mod tests {
         // and C4) that both certify A=0's voting block. certified_by_stake[0]
         // must include stake(1) exactly once.
         let context = setup(4);
-        let mut schedule = LeaderScheduleV3::new(context.clone(), 1, vec![0; 4]);
+        let mut schedule = LeaderScheduleV3::new(context.clone(), vec![0; 4]);
 
         let l0_1 = make_block(1, 0, vec![]);
         schedule.add_commit(make_commit(1, l0_1.reference(), vec![l0_1.clone()]));
