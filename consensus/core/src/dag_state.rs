@@ -487,7 +487,7 @@ impl DagState {
 
     /// Gets block infos available in the same slot.
     /// Must be called on slots above gc_round, otherwise the result may be misleading due to GC eviction.
-    #[allow(dead_code)] // First consumer (LeaderSlotDecider) lands in this PR; FlexCommitter follows.
+    #[allow(dead_code)]
     pub(crate) fn get_block_info_at_slot(&self, slot: Slot) -> Vec<(BlockRef, BlockInfo)> {
         assert!(
             slot.round > self.gc_round(),
@@ -957,7 +957,7 @@ impl DagState {
 
     /// Returns the `RoundInfo` for `round`, if retained. `None` if the round has
     /// been evicted (<= gc_round) or has not been reached yet.
-    #[allow(dead_code)] // First consumer (LeaderSlotDecider) lands in this PR; FlexCommitter follows.
+    #[allow(dead_code)]
     pub(crate) fn get_round_info(&self, round: Round) -> Option<&RoundInfo> {
         let front_round = self.round_info.front()?.round;
         if round < front_round || round <= self.gc_round() {
@@ -2056,6 +2056,93 @@ mod test {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_block_info_at_slot() {
+        let (mut context, _) = Context::new_for_test(4);
+        // Children-stake tracking is v3-only; enable it so total_children_stake
+        // is non-zero when round-2 blocks reference the slot.
+        context.protocol_config.set_enable_v3_for_testing(true);
+        let context = Arc::new(context);
+
+        let store = Arc::new(MemStore::new());
+        let mut dag_state = DagState::new(context.clone(), store.clone());
+
+        // Use a non-own author for the slot under test so accept_block
+        // accepts the equivocating second block (the own-authority check
+        // rejects equivocations for the local validator only).
+        let author_1 = AuthorityIndex::new_for_test(1);
+        let author_2 = AuthorityIndex::new_for_test(2);
+        let slot_1_1 = Slot::new(1, author_1);
+
+        // Empty: no blocks accepted yet.
+        assert!(dag_state.get_block_info_at_slot(slot_1_1).is_empty());
+
+        // Single block at the slot: returns one entry; total_children_stake
+        // is still zero because no round-2 block has been accepted.
+        let block_1_1 = VerifiedBlock::new_for_test(TestBlock::new(1, 1).build());
+        dag_state.accept_block(block_1_1.clone());
+        let infos = dag_state.get_block_info_at_slot(slot_1_1);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].0, block_1_1.reference());
+        assert_eq!(infos[0].1.block.reference(), block_1_1.reference());
+        assert_eq!(infos[0].1.total_children_stake, 0);
+
+        // Different slot still returns empty.
+        assert!(
+            dag_state
+                .get_block_info_at_slot(Slot::new(1, author_2))
+                .is_empty()
+        );
+
+        // Equivocation: a second round-1 block authored by 1 with a different
+        // timestamp yields a different digest, so both share the same slot.
+        let block_1_1_equiv =
+            VerifiedBlock::new_for_test(TestBlock::new(1, 1).set_timestamp_ms(1).build());
+        assert_ne!(block_1_1_equiv.reference(), block_1_1.reference());
+        dag_state.accept_block(block_1_1_equiv.clone());
+
+        let infos = dag_state.get_block_info_at_slot(slot_1_1);
+        assert_eq!(infos.len(), 2);
+        let returned_refs: BTreeSet<BlockRef> = infos.iter().map(|(r, _)| *r).collect();
+        assert_eq!(
+            returned_refs,
+            BTreeSet::from([block_1_1.reference(), block_1_1_equiv.reference()])
+        );
+
+        // Children-stake propagation: a round-2 block from author 2 referencing
+        // block_1_1 but not the equivocating block must update only the
+        // former's total_children_stake.
+        let block_2_2 = VerifiedBlock::new_for_test(
+            TestBlock::new(2, 2)
+                .set_ancestors(vec![block_1_1.reference()])
+                .build(),
+        );
+        dag_state.accept_block(block_2_2);
+
+        let stake_2 = context.committee.stake(author_2);
+        let by_ref: BTreeMap<BlockRef, BlockInfo> = dag_state
+            .get_block_info_at_slot(slot_1_1)
+            .into_iter()
+            .collect();
+        assert_eq!(by_ref[&block_1_1.reference()].total_children_stake, stake_2);
+        assert_eq!(by_ref[&block_1_1_equiv.reference()].total_children_stake, 0);
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "get_block_info_at_slot() should only be called for slots above gc_round"
+    )]
+    async fn test_get_block_info_at_slot_panics_at_or_below_gc_round() {
+        let (context, _) = Context::new_for_test(4);
+        let context = Arc::new(context);
+        let store = Arc::new(MemStore::new());
+        let dag_state = DagState::new(context, store);
+
+        // gc_round() is 0 before any commit; querying round 0 fails the
+        // slot.round > gc_round() guard.
+        let _ = dag_state.get_block_info_at_slot(Slot::new(0, AuthorityIndex::new_for_test(0)));
     }
 
     #[tokio::test]
