@@ -99,6 +99,14 @@ pub struct Parameters {
     /// Tonic network settings.
     #[serde(default = "TonicParameters::default")]
     pub tonic: TonicParameters,
+
+    /// Override for the address consensus binds to. When set, used instead of
+    /// deriving from the committee address (which yields 0.0.0.0:<port>).
+    /// Useful on hosts where another service holds the wildcard port.
+    /// String-typed so the field can be populated from a downstream crate
+    /// without forcing a shared Multiaddr type via [patch] surgery.
+    #[serde(skip)]
+    pub listen_address_override: Option<String>,
 }
 
 impl Parameters {
@@ -227,6 +235,7 @@ impl Default for Parameters {
             commit_sync_batches_ahead: Parameters::default_commit_sync_batches_ahead(),
             anemo: AnemoParameters::default(),
             tonic: TonicParameters::default(),
+            listen_address_override: None,
         }
     }
 }
